@@ -217,7 +217,7 @@ export default function ModelDetail() {
 
   const handleCheckoutNav = () => {
     setShowModal(false);
-    navigate(`/checkout?modelId=${model.id}&material=${material.id}&color=${color.id}&infill=${infill}&layer=${layerHeight.id}&price=${finalPrice}`);
+    navigate(`/checkout?modelId=${model.id}&modelName=${encodeURIComponent(model.name)}&material=${material.id}&color=${color.id}&infill=${infill}&layer=${layerHeight.id}&price=${finalPrice}`);
   };
 
   if (loading) return <DetailSkeleton />;

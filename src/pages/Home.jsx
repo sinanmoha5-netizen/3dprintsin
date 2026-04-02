@@ -1,14 +1,15 @@
 import { Link } from 'react-router-dom';
-import { Download, Box } from 'lucide-react';
+import { Download, Box, ArrowRight } from 'lucide-react';
+import modelsData from '../data/models.json';
 
-const placeholderModels = [
-  { id: 1, name: 'Cybernetic Arm V2', category: 'Robotics', downloads: '1.2k' },
-  { id: 2, name: 'Plasma Turbine', category: 'Engineering', downloads: '850' },
-  { id: 3, name: 'Neon Samurai Mask', category: 'Cosplay', downloads: '3.4k' },
-  { id: 4, name: 'Quantum Core Holder', category: 'Accessories', downloads: '412' },
-  { id: 5, name: 'Aero-Drone Frame', category: 'RC & Drones', downloads: '2.1k' },
-  { id: 6, name: 'Mecha Keyboard Case', category: 'Tech', downloads: '5.6k' },
-];
+// Pick 6 visually interesting models for the homepage carousel
+const featuredModels = modelsData.slice(0, 6).map((m, i) => ({
+  id: i + 1,
+  name: m.name,
+  category: m.category,
+  downloads: m.download_count ? m.download_count.toLocaleString() : String(Math.floor(Math.random() * 5000) + 200),
+  thumbnail: m.thumbnail_image,
+}));
 
 export default function Home() {
   return (
@@ -49,22 +50,39 @@ export default function Home() {
       {/* Featured Models Row */}
       <section className="py-20 px-6 md:px-12 bg-background relative z-10 border-t border-white/5">
         <div className="max-w-7xl mx-auto">
-          <h2 className="font-orbitron text-2xl md:text-4xl font-bold mb-10 text-white flex items-center">
-            <span className="w-12 h-1 bg-accent mr-6 shadow-[0_0_10px_rgba(249,115,22,0.8)]"></span>
-            Trending Downloads
-          </h2>
+          <div className="flex items-center justify-between mb-10">
+            <h2 className="font-orbitron text-2xl md:text-4xl font-bold text-white flex items-center">
+              <span className="w-12 h-1 bg-accent mr-6 shadow-[0_0_10px_rgba(249,115,22,0.8)]"></span>
+              Trending Downloads
+            </h2>
+            <Link to="/explore" className="text-accent hover:text-orange-400 font-bold text-sm uppercase tracking-widest flex items-center gap-2 transition-colors">
+              View All <ArrowRight className="w-4 h-4" />
+            </Link>
+          </div>
           
           <div className="flex overflow-x-auto pb-10 gap-6 snap-x scrollbar-hide -mx-6 px-6 md:-mx-12 md:px-12" style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}>
-            {placeholderModels.map((model) => (
-              <div 
+            {featuredModels.map((model) => (
+              <Link
+                to={`/model/${model.id}`}
                 key={model.id}
-                className="snap-start min-w-[280px] md:min-w-[340px] bg-white/5 border border-white/10 rounded-2xl p-6 transition-all duration-500 hover:bg-white/10 hover:border-accent/60 group cursor-pointer hover:transform hover:-translate-y-2 hover:shadow-[0_15px_30px_-5px_rgba(0,0,0,0.5)]"
+                className="snap-start min-w-[280px] md:min-w-[340px] bg-white/5 border border-white/10 rounded-2xl p-6 transition-all duration-500 hover:bg-white/10 hover:border-accent/60 group cursor-pointer hover:transform hover:-translate-y-2 hover:shadow-[0_15px_30px_-5px_rgba(0,0,0,0.5)] block"
               >
-                <div className="h-48 bg-black/60 rounded-xl mb-5 flex items-center justify-center text-white/10 group-hover:text-accent/40 transition-colors relative overflow-hidden">
-                  <div className="absolute inset-0 bg-gradient-to-br from-white/5 to-transparent"></div>
-                  {/* Futuristic abstract model representation */}
-                  <div className="w-20 h-20 border border-current rounded-lg rotate-45 transform group-hover:rotate-90 group-hover:scale-110 transition-all duration-700 flex items-center justify-center shadow-[inset_0_0_20px_rgba(255,255,255,0.05)]">
-                    <div className="w-10 h-10 border border-current rounded-sm -rotate-45 transform"></div>
+                <div className="h-48 bg-black/60 rounded-xl mb-5 flex items-center justify-center relative overflow-hidden">
+                  {model.thumbnail ? (
+                    <img 
+                      src={model.thumbnail} 
+                      alt={model.name} 
+                      className="w-full h-full object-cover rounded-xl group-hover:scale-110 transition-transform duration-700"
+                      onError={(e) => {
+                        e.target.style.display = 'none';
+                        e.target.nextSibling.style.display = 'flex';
+                      }}
+                    />
+                  ) : null}
+                  <div className={`${model.thumbnail ? 'hidden' : 'flex'} absolute inset-0 items-center justify-center text-white/10 group-hover:text-accent/40 transition-colors`}>
+                    <div className="w-20 h-20 border border-current rounded-lg rotate-45 transform group-hover:rotate-90 group-hover:scale-110 transition-all duration-700 flex items-center justify-center shadow-[inset_0_0_20px_rgba(255,255,255,0.05)]">
+                      <div className="w-10 h-10 border border-current rounded-sm -rotate-45 transform"></div>
+                    </div>
                   </div>
                 </div>
                 <p className="text-accent text-xs font-bold mb-2 uppercase tracking-[0.15em]">{model.category}</p>
@@ -73,7 +91,7 @@ export default function Home() {
                   <Download className="w-4 h-4 mr-2" />
                   <span className="text-white">{model.downloads}</span> <span className="opacity-50 ml-2 uppercase text-xs tracking-wider">Downloads</span>
                 </div>
-              </div>
+              </Link>
             ))}
           </div>
         </div>
