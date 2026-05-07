@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>✨ Shape Drop — Gesture Game</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Rajdhani:wght@400;600&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #000;
+            overflow: hidden;
+        }
+
+        #video {
+            display: none;
+        }
+
+        #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            display: block;
+        }
+
+        #score-display {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-family: 'Orbitron', monospace;
+            font-size: 28px;
+            font-weight: 900;
+            color: #fff;
+            text-shadow: 0 0 20px #00f5ff, 0 0 40px #00f5ff88;
+            letter-spacing: 4px;
+            pointer-events: none;
+            z-index: 10;
+        }
+
+        #combo-display {
+            position: absolute;
+            top: 65px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-family: 'Rajdhani', sans-serif;
+            font-size: 16px;
+            font-weight: 600;
+            color: #ffaa00;
+            text-shadow: 0 0 10px #ffaa00;
+            letter-spacing: 3px;
+            pointer-events: none;
+            z-index: 10;
+            opacity: 0;
+            transition: opacity 0.3s;
+        }
+
+        #instructions {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-family: 'Rajdhani', sans-serif;
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.4);
+            letter-spacing: 2px;
+            text-align: center;
+            pointer-events: none;
+            z-index: 10;
+            white-space: nowrap;
+        }
+
+        #status {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            font-family: 'Rajdhani', monospace;
+            font-size: 12px;
+            color: rgba(255, 255, 255, 0.3);
+            letter-spacing: 1px;
+            pointer-events: none;
+            z-index: 10;
+        }
+    </style>
+</head>
+
+<body>
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas"></canvas>
+    <div id="score-display">SCORE: 0</div>
+    <div id="combo-display">COMBO x1</div>
+    <div id="status">Loading AI…</div>
+    <div id="instructions">☝️ DRAW CLOSED SHAPE &nbsp;|&nbsp; 🤏 PINCH = ERASE &nbsp;|&nbsp; 🙌 BOTH HANDS = BUCKET
+    </div>
+
+    <!-- Matter.js physics -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+    <script type="module">
+        import { FilesetResolver, HandLandmarker }
+            from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+        // ─── Canvas / sizing ───────────────────────────────────────────────
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const scoreEl = document.getElementById('score-display');
+        const comboEl = document.getElementById('combo-display');
+        const statusEl = document.getElementById('status');
+
+        let W = canvas.width = window.innerWidth;
+        let H = canvas.height = window.innerHeight;
+        window.addEventListener('resize', () => {
+            W = canvas.width = window.innerWidth;
+            H = canvas.height = window.innerHeight;
+        });
+
+        // ─── Physics (Matter.js) ────────────────────────────────────────────
+        const { Engine, Render, Runner, Bodies, Body, Composite, Events, Vector, Vertices, Common } = Matter;
+        const engine = Engine.create({ gravity: { y: 1.2 } });
+        const world = engine.world;
+
+        // Invisible floor & walls
+        const floor = Bodies.rectangle(W / 2, H + 30, W * 2, 60, { isStatic: true, label: 'floor' });
+        const wallL = Bodies.rectangle(-30, H / 2, 60, H * 2, { isStatic: true, label: 'wall' });
+        const wallR = Bodies.rectangle(W + 30, H / 2, 60, H * 2, { isStatic: true, label: 'wall' });
+        Composite.add(world, [floor, wallL, wallR]);
+
+        // ─── Game state ─────────────────────────────────────────────────────
+        let score = 0;
+        let combo = 1;
+        let comboTimer = null;
+        let physicsShapes = [];   // { body, color, points(convex hull) }
+        let neonStrokes = [];   // drawn lines (static, collideable visual only)
+        let currentStroke = null; // { points[], color }
+        let isDrawing = false;
+        let particles = [];   // score pop / star effects
+        let scorePopups = [];   // floating +N text
+        let bucket = null; // { x, y, w, h } when two hands shown
+        let bucketVisible = false;
+        let lastBucketScore = 0;
+
+        // Neon palette
+        const COLORS = ['#ff4d6d', '#00f5ff', '#a8ff3e', '#ffaa00', '#bf5fff', '#ff9de2'];
+        let currentColor = COLORS[0];
+        let colorIndex = 0;
+
+        // ─── Camera ─────────────────────────────────────────────────────────
+        async function startCamera() {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+            video.srcObject = stream;
+            return new Promise(r => { video.onloadeddata = r; });
+        }
+
+        // ─── MediaPipe ──────────────────────────────────────────────────────
+        let handLandmarker;
+        async function setupAI() {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+            );
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 2
+            });
+        }
+
+        // ─── Gesture helpers ────────────────────────────────────────────────
+        function indexTip(lm) {
+            return { x: (1 - lm[8].x) * W, y: lm[8].y * H };
+        }
+        function isIndexOnly(lm) {
+            return lm[8].y < lm[6].y &&
+                lm[12].y > lm[10].y &&
+                lm[16].y > lm[14].y &&
+                lm[20].y > lm[18].y;
+        }
+        function isPinching(lm) {
+            const dx = lm[4].x - lm[8].x, dy = lm[4].y - lm[8].y;
+            return Math.sqrt(dx * dx + dy * dy) < 0.05;
+        }
+        function palmCenter(lm) {
+            return { x: (1 - lm[0].x) * W, y: lm[0].y * H };
+        }
+
+        // ─── Convex hull (Graham scan) ──────────────────────────────────────
+        function convexHull(pts) {
+            if (pts.length < 3) return pts;
+            pts = [...pts].sort((a, b) => a.x !== b.x ? a.x - b.x : a.y - b.y);
+            const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+            const lower = [], upper = [];
+            for (const p of pts) {
+                while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+                lower.push(p);
+            }
+            for (let i = pts.length - 1; i >= 0; i--) {
+                const p = pts[i];
+                while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+                upper.push(p);
+            }
+            upper.pop(); lower.pop();
+            return lower.concat(upper);
+        }
+
+        // Downsample points
+        function downsample(pts, n = 16) {
+            if (pts.length <= n) return pts;
+            const out = [];
+            const step = (pts.length - 1) / (n - 1);
+            for (let i = 0; i < n; i++) out.push(pts[Math.round(i * step)]);
+            return out;
+        }
+
+        // Check if stroke is closed enough
+        function isClosed(pts, thresh = 80) {
+            if (pts.length < 8) return false;
+            const dx = pts[0].x - pts[pts.length - 1].x;
+            const dy = pts[0].y - pts[pts.length - 1].y;
+            return Math.sqrt(dx * dx + dy * dy) < thresh;
+        }
+
+        // ─── Create static bodies for neon lines ───────────────────────────
+        function createStaticLineBodies(pts) {
+            const bodies = [];
+            // Downsample slightly to smooth and reduce body count
+            const sampled = downsample(pts, Math.max(2, Math.floor(pts.length / 3)));
+            
+            for (let i = 0; i < sampled.length - 1; i++) {
+                const p1 = sampled[i];
+                const p2 = sampled[i+1];
+                const dx = p2.x - p1.x;
+                const dy = p2.y - p1.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist < 5) continue; // skip tiny segments
+                
+                const cx = p1.x + dx / 2;
+                const cy = p1.y + dy / 2;
+                const angle = Math.atan2(dy, dx);
+                
+                const rect = Bodies.rectangle(cx, cy, dist + 4, 12, {
+                    angle: angle,
+                    isStatic: true,
+                    friction: 0.8,
+                    restitution: 0.5,
+                    label: 'neonLine'
+                });
+                bodies.push(rect);
+            }
+            return bodies;
+        }
+
+        // ─── Create physics shape from stroke ───────────────────────────────
+        function createPhysicsShape(strokePts, color) {
+            const sampled = downsample(strokePts, 20);
+            const hull = convexHull(sampled);
+            if (hull.length < 3) return;
+
+            // Centroid
+            let cx = 0, cy = 0;
+            hull.forEach(p => { cx += p.x; cy += p.y; });
+            cx /= hull.length; cy /= hull.length;
+
+            // Scale down slightly for stability
+            const verts = hull.map(p => ({ x: p.x - cx, y: p.y - cy }));
+            const area = Math.abs(verts.reduce((s, p, i) => {
+                const n = verts[(i + 1) % verts.length];
+                return s + p.x * n.y - n.x * p.y;
+            }, 0)) / 2;
+            if (area < 500) return; // too small
+
+            try {
+                const body = Bodies.fromVertices(cx, cy, verts, {
+                    restitution: 0.4,
+                    friction: 0.3,
+                    frictionAir: 0.01,
+                    label: 'shape'
+                }, true);
+                if (!body) return;
+                Composite.add(world, body);
+                physicsShapes.push({ body, color, originalVerts: hull });
+                spawnShapeParticles(cx, cy, color);
+            } catch (e) { console.warn('Shape creation failed', e); }
+        }
+
+        // ─── Drawing ────────────────────────────────────────────────────────
+        function drawNeon(x1, y1, x2, y2, color, width = 3) {
+            ctx.save();
+            ctx.globalCompositeOperation = 'screen';
+            ctx.strokeStyle = color;
+            ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+            [{ w: width + 10, a: 0.08 }, { w: width + 5, a: 0.2 }, { w: width, a: 1 }].forEach(({ w, a }) => {
+                ctx.lineWidth = w; ctx.globalAlpha = a;
+                ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+            });
+            ctx.restore();
+        }
+
+        function drawNeonPath(pts, color, close = false, fill = false) {
+            if (pts.length < 2) return;
+            ctx.save();
+            ctx.globalCompositeOperation = 'screen';
+            ctx.strokeStyle = color;
+            ctx.fillStyle = color;
+            ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+            const layers = [
+                { w: 12, a: 0.06 },
+                { w: 6, a: 0.18 },
+                { w: 2, a: 1 }
+            ];
+            for (const { w, a } of layers) {
+                ctx.lineWidth = w; ctx.globalAlpha = a;
+                ctx.beginPath();
+                ctx.moveTo(pts[0].x, pts[0].y);
+                pts.slice(1).forEach(p => ctx.lineTo(p.x, p.y));
+                if (close) ctx.closePath();
+                if (fill) { ctx.globalAlpha = a * 0.3; ctx.fill(); ctx.globalAlpha = a; }
+                ctx.stroke();
+            }
+            ctx.restore();
+        }
+
+        // ─── Physics body rendering ──────────────────────────────────────────
+        function drawPhysicsShapes() {
+            for (const s of physicsShapes) {
+                const verts = s.body.vertices;
+                const pts = verts.map(v => ({ x: v.x, y: v.y }));
+                
+                // Solid fill for the 2D shapes
+                ctx.save();
+                ctx.beginPath();
+                ctx.moveTo(pts[0].x, pts[0].y);
+                pts.slice(1).forEach(p => ctx.lineTo(p.x, p.y));
+                ctx.closePath();
+                ctx.fillStyle = s.color;
+                ctx.globalAlpha = 0.85; // Solid look
+                ctx.fill();
+                
+                // Outline glow
+                ctx.lineWidth = 4;
+                ctx.strokeStyle = '#ffffff';
+                ctx.globalAlpha = 0.4;
+                ctx.stroke();
+                ctx.restore();
+            }
+        }
+
+        // ─── Bucket ──────────────────────────────────────────────────────────
+        let bucketBody = null; // static sensor
+        let bucketLeftWall, bucketRightWall, bucketBottom;
+
+        function showBucket(cx, cy) {
+            const bw = 160, bh = 100;
+            bucket = { x: cx - bw / 2, y: cy - bh / 2, w: bw, h: bh, cx, cy };
+
+            // Remove old bucket bodies
+            if (bucketLeftWall) Composite.remove(world, bucketLeftWall);
+            if (bucketRightWall) Composite.remove(world, bucketRightWall);
+            if (bucketBottom) Composite.remove(world, bucketBottom);
+
+            const thick = 12;
+            bucketLeftWall = Bodies.rectangle(cx - bw / 2, cy, thick, bh, { isStatic: true, label: 'bucket', isSensor: false });
+            bucketRightWall = Bodies.rectangle(cx + bw / 2, cy, thick, bh, { isStatic: true, label: 'bucket', isSensor: false });
+            bucketBottom = Bodies.rectangle(cx, cy + bh / 2, bw, thick, { isStatic: true, label: 'bucket', isSensor: false, isTrigger: true });
+            Composite.add(world, [bucketLeftWall, bucketRightWall, bucketBottom]);
+            bucketVisible = true;
+        }
+
+        function hideBucket() {
+            if (bucketLeftWall) Composite.remove(world, bucketLeftWall);
+            if (bucketRightWall) Composite.remove(world, bucketRightWall);
+            if (bucketBottom) Composite.remove(world, bucketBottom);
+            bucketLeftWall = bucketRightWall = bucketBottom = null;
+            bucketVisible = false;
+            bucket = null;
+        }
+
+        function drawBucket() {
+            if (!bucket) return;
+            const { x, y, w, h } = bucket;
+            const color = '#ffdd00';
+
+            ctx.save();
+            ctx.globalCompositeOperation = 'screen';
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 3;
+            ctx.shadowColor = color;
+            ctx.shadowBlur = 20;
+            ctx.globalAlpha = 0.9;
+
+            // Bucket shape (open top trapezoid)
+            ctx.beginPath();
+            ctx.moveTo(x + 15, y);          // top left (wider)
+            ctx.lineTo(x + w - 15, y);      // top right
+            ctx.lineTo(x + w, y + h);       // bottom right
+            ctx.lineTo(x, y + h);           // bottom left
+            ctx.closePath();
+            ctx.stroke();
+
+            // Glowing fill
+            ctx.globalAlpha = 0.08;
+            ctx.fillStyle = color;
+            ctx.fill();
+
+            // Handle
+            ctx.globalAlpha = 0.7;
+            ctx.beginPath();
+            ctx.arc(x + w / 2, y - 15, 20, Math.PI, 0);
+            ctx.stroke();
+
+            // Stars on bucket
+            ctx.font = '18px serif';
+            ctx.globalAlpha = 0.8;
+            ctx.fillStyle = color;
+            ctx.fillText('⭐', x + w / 2 - 10, y + h - 15);
+
+            ctx.restore();
+        }
+
+        // ─── Check shapes inside bucket ─────────────────────────────────────
+        function checkBucketCollisions() {
+            if (!bucketVisible || !bucket) return;
+            const { x, y, w, h } = bucket;
+            const toRemove = [];
+
+            for (const s of physicsShapes) {
+                const pos = s.body.position;
+                if (pos.x > x && pos.x < x + w && pos.y > y && pos.y < y + h) {
+                    // Inside bucket!
+                    toRemove.push(s);
+                    const pts = combo > 1 ? combo * 10 : 10;
+                    score += pts;
+                    combo++;
+                    clearTimeout(comboTimer);
+                    comboTimer = setTimeout(() => { combo = 1; comboEl.style.opacity = 0; }, 3000);
+                    comboEl.textContent = `COMBO ×${combo}`;
+                    comboEl.style.opacity = 1;
+                    scoreEl.textContent = `SCORE: ${score}`;
+                    spawnStars(pos.x, pos.y, pts);
+                    addScorePopup(pos.x, pos.y, `+${pts}`);
+                }
+            }
+
+            for (const s of toRemove) {
+                Composite.remove(world, s.body);
+                physicsShapes = physicsShapes.filter(x => x !== s);
+            }
+        }
+
+        // ─── Particles ───────────────────────────────────────────────────────
+        function spawnShapeParticles(x, y, color) {
+            for (let i = 0; i < 20; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = Math.random() * 5 + 2;
+                particles.push({
+                    x, y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed,
+                    life: 1, size: Math.random() * 4 + 2,
+                    color, type: 'spark'
+                });
+            }
+        }
+
+        function spawnStars(x, y, pts) {
+            const count = Math.min(pts, 40);
+            for (let i = 0; i < count; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = Math.random() * 8 + 3;
+                particles.push({
+                    x, y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed - 3,
+                    life: 1, size: Math.random() * 6 + 3,
+                    color: ['#ffdd00', '#ffaa00', '#fff', '#00f5ff'][Math.floor(Math.random() * 4)],
+                    type: 'star', rot: Math.random() * Math.PI * 2
+                });
+            }
+        }
+
+        function addScorePopup(x, y, text) {
+            scorePopups.push({ x, y, text, life: 1, vy: -2 });
+        }
+
+        function updateParticles() {
+            particles = particles.filter(p => p.life > 0);
+            for (const p of particles) {
+                p.x += p.vx; p.y += p.vy; p.vy += 0.15;
+                p.life -= p.type === 'star' ? 0.02 : 0.04;
+                ctx.save();
+                ctx.globalCompositeOperation = 'screen';
+                ctx.globalAlpha = p.life;
+                ctx.fillStyle = p.color;
+                if (p.type === 'star') {
+                    drawStar(p.x, p.y, p.size, p.rot);
+                } else {
+                    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2); ctx.fill();
+                }
+                ctx.restore();
+            }
+
+            scorePopups = scorePopups.filter(p => p.life > 0);
+            for (const p of scorePopups) {
+                p.y += p.vy; p.life -= 0.02;
+                ctx.save();
+                ctx.globalAlpha = p.life;
+                ctx.font = `bold ${28 + (1 - p.life) * 10}px Orbitron`;
+                ctx.fillStyle = '#ffdd00';
+                ctx.shadowColor = '#ffdd00';
+                ctx.shadowBlur = 15;
+                ctx.textAlign = 'center';
+                ctx.fillText(p.text, p.x, p.y);
+                ctx.restore();
+            }
+        }
+
+        function drawStar(x, y, r, rot) {
+            ctx.save();
+            ctx.translate(x, y); ctx.rotate(rot);
+            ctx.beginPath();
+            for (let i = 0; i < 5; i++) {
+                const a = (i * 4 * Math.PI / 5) - Math.PI / 2;
+                const b = ((i * 4 + 2) * Math.PI / 5) - Math.PI / 2;
+                i === 0 ? ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r) : ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+                ctx.lineTo(Math.cos(b) * r * 0.4, Math.sin(b) * r * 0.4);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+        }
+
+        // ─── Hand skeleton (subtle) ───────────────────────────────────────────
+        const HAND_CONNECTIONS = [
+            [0, 1], [1, 2], [2, 3], [3, 4],
+            [0, 5], [5, 6], [6, 7], [7, 8],
+            [5, 9], [9, 10], [10, 11], [11, 12],
+            [9, 13], [13, 14], [14, 15], [15, 16],
+            [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]
+        ];
+        function drawHandSkeleton(lm, color = 'rgba(255,255,255,0.2)') {
+            ctx.save();
+            ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.globalAlpha = 0.3;
+            for (const [a, b] of HAND_CONNECTIONS) {
+                ctx.beginPath();
+                ctx.moveTo((1 - lm[a].x) * W, lm[a].y * H);
+                ctx.lineTo((1 - lm[b].x) * W, lm[b].y * H);
+                ctx.stroke();
+            }
+            ctx.restore();
+        }
+
+        // ─── Main Loop ───────────────────────────────────────────────────────
+        let lastVideoTime = -1;
+        let frameCount = 0;
+
+        function loop() {
+            requestAnimationFrame(loop);
+
+            // Draw mirrored camera feed (dim)
+            ctx.save();
+            ctx.globalAlpha = 0.15;
+            ctx.scale(-1, 1);
+            ctx.drawImage(video, -W, 0, W, H);
+            ctx.restore();
+
+            // Scanline atmosphere
+            if (frameCount % 3 === 0) {
+                ctx.save();
+                ctx.globalAlpha = 0.03;
+                ctx.fillStyle = '#00f5ff';
+                for (let y = 0; y < H; y += 4) {
+                    ctx.fillRect(0, y, W, 1);
+                }
+                ctx.restore();
+            }
+            frameCount++;
+
+            // Physics step
+            Engine.update(engine, 1000 / 60);
+
+            // Remove shapes that fell off screen
+            physicsShapes = physicsShapes.filter(s => {
+                if (s.body.position.y > H + 200) {
+                    Composite.remove(world, s.body);
+                    return false;
+                }
+                return true;
+            });
+
+            // Draw strokes (static neon lines)
+            for (const stroke of neonStrokes) {
+                drawNeonPath(stroke.points, stroke.color);
+            }
+
+            // Draw current stroke being drawn
+            if (currentStroke && currentStroke.points.length > 1) {
+                drawNeonPath(currentStroke.points, currentStroke.color,
+                    isClosed(currentStroke.points, 60));
+            }
+
+            // Draw physics shapes
+            drawPhysicsShapes();
+
+            // Bucket
+            if (bucketVisible) {
+                drawBucket();
+                checkBucketCollisions();
+            }
+
+            // Particles & popups
+            updateParticles();
+
+            // Hand tracking
+            if (!handLandmarker || video.readyState < 2) return;
+            if (video.currentTime === lastVideoTime) return;
+            lastVideoTime = video.currentTime;
+
+            const results = handLandmarker.detectForVideo(video, performance.now());
+            const hands = results.landmarks || [];
+
+            // Draw hand skeletons
+            for (const lm of hands) drawHandSkeleton(lm);
+
+            if (hands.length >= 2) {
+                // Both hands → show bucket between palms
+                const p1 = palmCenter(hands[0]);
+                const p2 = palmCenter(hands[1]);
+                const cx = (p1.x + p2.x) / 2;
+                const cy = (p1.y + p2.y) / 2;
+                showBucket(cx, cy);
+                // Stop drawing when both hands visible
+                if (isDrawing && currentStroke) {
+                    tryFinalizeStroke();
+                }
+            } else {
+                hideBucket();
+
+                if (hands.length === 1) {
+                    const lm = hands[0];
+                    const tip = indexTip(lm);
+
+                    if (isPinching(lm)) {
+                        // Erase mode
+                        if (isDrawing) { currentStroke = null; isDrawing = false; }
+                        
+                        // Erase open strokes and their physics bodies
+                        const strokesToRemove = neonStrokes.filter(s =>
+                            s.points.some(p => Math.hypot(p.x - tip.x, p.y - tip.y) < 50)
+                        );
+                        for (const s of strokesToRemove) {
+                            if (s.bodies && s.bodies.length > 0) Composite.remove(world, s.bodies);
+                        }
+                        neonStrokes = neonStrokes.filter(s => !strokesToRemove.includes(s));
+                        
+                        // Erase physics shapes near pinch
+                        const toRemove = physicsShapes.filter(s =>
+                            Math.hypot(s.body.position.x - tip.x, s.body.position.y - tip.y) < 60
+                        );
+                        for (const s of toRemove) Composite.remove(world, s.body);
+                        physicsShapes = physicsShapes.filter(s => !toRemove.includes(s));
+
+                        // Erase cursor
+                        ctx.save();
+                        ctx.strokeStyle = 'rgba(255,100,100,0.8)';
+                        ctx.lineWidth = 2;
+                        ctx.beginPath(); ctx.arc(tip.x, tip.y, 30, 0, Math.PI * 2); ctx.stroke();
+                        ctx.restore();
+
+                    } else if (isIndexOnly(lm)) {
+                        // Draw mode
+                        if (!isDrawing) {
+                            isDrawing = true;
+                            colorIndex = (colorIndex + 1) % COLORS.length;
+                            currentColor = COLORS[colorIndex];
+                            currentStroke = { points: [{ x: tip.x, y: tip.y }], color: currentColor };
+                        } else {
+                            const last = currentStroke.points[currentStroke.points.length - 1];
+                            const dist = Math.hypot(tip.x - last.x, tip.y - last.y);
+                            if (dist > 6) currentStroke.points.push({ x: tip.x, y: tip.y });
+
+                            // Auto-close detection
+                            if (currentStroke.points.length > 20 && isClosed(currentStroke.points, 70)) {
+                                tryFinalizeStroke();
+                            }
+                        }
+
+                        // Fingertip glow
+                        ctx.save();
+                        ctx.globalCompositeOperation = 'screen';
+                        ctx.fillStyle = currentColor;
+                        ctx.shadowColor = currentColor;
+                        ctx.shadowBlur = 20;
+                        ctx.globalAlpha = 0.9;
+                        ctx.beginPath(); ctx.arc(tip.x, tip.y, 5, 0, Math.PI * 2); ctx.fill();
+                        ctx.restore();
+
+                    } else {
+                        // Finger not in draw pose — finalize if drawing
+                        if (isDrawing) tryFinalizeStroke();
+                    }
+                } else {
+                    if (isDrawing) tryFinalizeStroke();
+                }
+            }
+        }
+
+        function tryFinalizeStroke() {
+            if (!currentStroke || currentStroke.points.length < 8) {
+                currentStroke = null; isDrawing = false; return;
+            }
+            if (isClosed(currentStroke.points, 90)) {
+                // Closed shape → physics!
+                createPhysicsShape(currentStroke.points, currentStroke.color);
+            } else {
+                // Open stroke → static neon line with collision bodies
+                const bodies = createStaticLineBodies(currentStroke.points);
+                if (bodies.length > 0) Composite.add(world, bodies);
+                
+                neonStrokes.push({ 
+                    points: currentStroke.points, 
+                    color: currentStroke.color,
+                    bodies: bodies 
+                });
+            }
+            currentStroke = null;
+            isDrawing = false;
+        }
+
+        // ─── Boot ────────────────────────────────────────────────────────────
+        async function main() {
+            try {
+                statusEl.textContent = 'Starting camera…';
+                await startCamera();
+                statusEl.textContent = 'Loading AI models…';
+                await setupAI();
+                statusEl.textContent = '';
+                loop();
+            } catch (e) {
+                statusEl.textContent = '❌ ' + e.message;
+                console.error(e);
+            }
+        }
+
+        main();
+    </script>
+</body>
+
+</html>
